@@ -273,6 +273,16 @@ fn probe(url: &str) -> Option<Source> {
     })
 }
 
+// Only shorten the wait for fresh, verifiable transfers. An ETag checkpoint
+// may belong to the last mirror to respond, so keep its original deadline.
+fn ready_for_transfer(sources: &[Source], has_md5: bool, previous: Option<&Meta>) -> bool {
+    if !has_md5 || matches!(previous.map(|m| &m.identity), Some(Identity::Etag { .. })) {
+        return false;
+    }
+    let Some(first) = sources.iter().find(|s| s.ranged) else { return false };
+    sources.iter().any(|s| s.ranged && s.total == first.total && s.url != first.url)
+}
+
 fn select_sources(
     candidates: &[String],
     md5: Option<&str>,
@@ -299,14 +309,19 @@ fn select_sources(
         });
     }
     drop(send);
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut deadline = Instant::now() + Duration::from_secs(6);
     let mut sources = Vec::new();
     while let Some(wait) = deadline.checked_duration_since(Instant::now()) {
         if progress.interruption().is_some() {
             return Vec::new();
         }
         match receive.recv_timeout(wait.min(Duration::from_millis(200))) {
-            Ok(source) => sources.push(source),
+            Ok(source) => {
+                sources.push(source);
+                if ready_for_transfer(&sources, md5.is_some(), previous) {
+                    deadline = deadline.min(Instant::now() + Duration::from_millis(350));
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -914,6 +929,19 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_start_needs_distinct_compatible_ranges() {
+        let source = |url: &str, total, ranged| Source {
+            url: url.into(), total, ranged, speed: 100., etag: None,
+        };
+        let mut routes = vec![source("a", 1024, true), source("a", 1024, true),
+            source("b", 512, true), source("c", 1024, false)];
+        assert!(!ready_for_transfer(&routes, true, None));
+        routes.push(source("d", 1024, true));
+        assert!(!ready_for_transfer(&routes, false, None));
+        assert!(ready_for_transfer(&routes, true, None));
+    }
 
     #[test]
     fn loopback_retries_short_body_resumes_and_verifies_bytes() {

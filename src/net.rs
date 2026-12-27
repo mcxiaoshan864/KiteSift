@@ -30,6 +30,7 @@ fn build_client(proxy: Option<&str>) -> HttpClient {
     // With reqwest's blocking client this timeout applies to each streaming read.
     // A slow transfer can keep making progress, but a stalled read cannot delay a pause indefinitely.
     let mut builder = reqwest::blocking::Client::builder()
+        .http2_adaptive_window(true)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .redirect(redirect_policy())
@@ -113,6 +114,7 @@ pub fn configure(proxy: Option<String>) {
     let main = Arc::new(build_client(proxy));
     *client_slot().write().unwrap() = Some(main);
     let mut probe = reqwest::blocking::Client::builder()
+        .http2_adaptive_window(true)
         .timeout(Duration::from_secs(6))
         .connect_timeout(Duration::from_secs(4))
         .redirect(redirect_policy())

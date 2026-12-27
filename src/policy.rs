@@ -15,6 +15,7 @@ pub(super) struct Scheduler {
     limit: usize,
     max: usize,
     successes: usize,
+    warmup: bool,
 }
 
 impl Scheduler {
@@ -32,6 +33,7 @@ impl Scheduler {
             limit: max.min(4),
             max,
             successes: 0,
+            warmup: true,
         }
     }
 
@@ -71,12 +73,16 @@ impl Scheduler {
             r.failures = r.failures.saturating_sub(1);
             self.successes += 1;
             if self.successes >= self.limit {
-                self.limit = (self.limit + 1).min(self.max);
+                // Grow by rounds of verified blocks, not by timer. Any failure
+                // permanently switches this transfer back to additive recovery.
+                let step = if self.warmup { self.limit.min(4) } else { 1 };
+                self.limit = (self.limit + step).min(self.max);
                 self.successes = 0;
             }
         } else {
             r.failures = (r.failures + 1).min(5);
             r.retry_after = Instant::now() + Duration::from_secs(1 << r.failures);
+            self.warmup = false;
             self.limit = self.limit.div_ceil(2);
             self.successes = 0;
         }
@@ -170,12 +176,30 @@ mod tests {
             assert_eq!(i, 0);
             s.finish(i, Some(1000.));
         }
-        assert_eq!(s.limit(), 5);
+        assert_eq!(s.limit(), 8);
         let i = s.pick(None, false);
         s.finish(i, None);
-        assert_eq!(s.limit(), 3);
+        assert_eq!(s.limit(), 4);
         assert_eq!(s.pick(Some(i), false), 1);
     }
+    #[test]
+    fn ramp_respects_cap_and_recovers_conservatively() {
+        let mut s = Scheduler::new([1024.].into_iter(), 10);
+        for _ in 0..12 {
+            let i = s.pick(None, false);
+            s.finish(i, Some(1024.));
+        }
+        assert_eq!(s.limit(), 10);
+        let i = s.pick(None, false);
+        s.finish(i, None);
+        assert_eq!(s.limit(), 5);
+        for _ in 0..5 {
+            let i = s.pick(None, false);
+            s.finish(i, Some(1024.));
+        }
+        assert_eq!(s.limit(), 6);
+    }
+
     #[test]
     fn rate_credit_is_bounded_and_interruptible() {
         let l = Limiter::new();
