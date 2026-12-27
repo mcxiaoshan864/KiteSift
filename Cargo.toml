@@ -1,6 +1,6 @@
 [package]
 name = "kitesift"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 description = "拾包鸢 KiteSift · 适用于 Windows 的第三方固件下载器"
 license = "MIT"
@@ -10,6 +10,7 @@ repository = "https://github.com/mcxiaoshan864/KiteSift"
 embed-resource = "3"
 
 [dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
 windows-reactor = "0.100"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,6 +1,5 @@
 //! HTTP helpers: Xiaomi CDN mirrors, Referer header, tracker data fetch.
 
-use std::process::Command;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -135,42 +134,66 @@ pub fn client() -> Arc<HttpClient> {
     Arc::clone(client_slot().read().unwrap().as_ref().expect("client"))
 }
 
-/// 读取 Windows「Internet 选项」里的代理设置（Clash / v2ray 开启系统代理时）
+/// Read the current user's manual proxy directly, without launching reg.exe.
 pub fn system_proxy() -> Option<String> {
-    let enabled = Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-            "/v",
-            "ProxyEnable",
-        ])
-        .output()
-        .ok()?;
-    if !String::from_utf8_lossy(&enabled.stdout).contains("0x1") {
-        return None;
+    use windows_sys::core::w;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut enabled = 0u32;
+    let mut size = std::mem::size_of_val(&enabled) as u32;
+    // SAFETY: the key and value names are terminated UTF-16 strings, and each
+    // output buffer remains live with its byte capacity passed in size.
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, key, w!("ProxyEnable"), RRF_RT_REG_DWORD,
+            std::ptr::null_mut(), (&raw mut enabled).cast(), &mut size) != 0 || enabled == 0 {
+            return None;
+        }
     }
-    let server = Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-            "/v",
-            "ProxyServer",
-        ])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&server.stdout).to_string();
-    let value = text.split("REG_SZ").nth(1)?.trim().to_string();
-    if value.is_empty() {
-        return None;
+    let mut buf = [0u16; 4096];
+    size = std::mem::size_of_val(&buf) as u32;
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, key, w!("ProxyServer"), RRF_RT_REG_SZ,
+            std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) != 0 {
+            return None;
+        }
     }
-    // 可能是 "host:port" 或 "http=host:port;https=host:port"
-    let picked = value
-        .split(';')
-        .find_map(|part| part.strip_prefix("http="))
-        .unwrap_or(&value)
-        .trim()
-        .to_string();
-    Some(format!("http://{picked}"))
+    let end = buf.iter().position(|&c| c == 0)?;
+    proxy_address(&String::from_utf16(&buf[..end]).ok()?)
+}
+
+fn proxy_address(value: &str) -> Option<String> {
+    let value = value.trim();
+    let address = if value.contains('=') {
+        ["http", "https"].iter().find_map(|kind| {
+            value.split(';').find_map(|entry| {
+                let (name, addr) = entry.split_once('=')?;
+                (name.trim().eq_ignore_ascii_case(kind) && !addr.trim().is_empty())
+                    .then_some(addr.trim())
+            })
+        })?
+    } else {
+        value
+    };
+    if address.is_empty() { return None; }
+    let url = if address.contains("://") {
+        address.to_string()
+    } else {
+        format!("http://{address}")
+    };
+    reqwest::Proxy::all(&url).ok().map(|_| url)
+}
+
+#[test]
+fn parses_windows_proxy_settings() {
+    for value in ["127.0.0.1:7890", "http://127.0.0.1:7890",
+                  "https=other:8080; HTTP=127.0.0.1:7890", "https=127.0.0.1:7890"] {
+        assert_eq!(proxy_address(value).as_deref(), Some("http://127.0.0.1:7890"));
+    }
+    for value in ["", "http=;https=", "socks=localhost:1080", "bad host:abc"] {
+        assert_eq!(proxy_address(value), None);
+    }
 }
 
 /// 测速专用客户端：整体 6 秒超时，避免慢节点拖住启动

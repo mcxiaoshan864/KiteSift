@@ -26,7 +26,6 @@ const WINDOW_TITLE: &str = concat!("拾包鸢 KiteSift · 固件下载器 v", en
 
 const CARD: Color = Color::argb(26, 255, 255, 255);
 const SHADE: Color = Color::argb(140, 0, 0, 0);
-const MUTED: Color = Color::argb(170, 255, 255, 255);
 
 struct Stats {
     started: Instant,
@@ -140,6 +139,7 @@ struct AppState {
     next_id: u64,
     settings: Settings,
     show_settings: bool,
+    saving_settings: bool,
     changelog: Option<(String, String)>,
     status: String,
     loading: bool,
@@ -183,6 +183,7 @@ enum Msg {
     ShowLog,
     OpenSettings,
     CloseSettings(bool),
+    SettingsSaved(Result<(Settings, bool), String>),
     SetDir(String),
     SetConns(Option<f64>),
     SetMaxTasks(Option<f64>),
@@ -644,6 +645,7 @@ impl Component for AppState {
             draft: settings.clone(),
             settings,
             show_settings: false,
+            saving_settings: false,
             changelog: None,
             status: "正在获取固件目录…".into(),
             loading: true,
@@ -980,18 +982,37 @@ impl Component for AppState {
                 self.settings_note.clear();
                 self.show_settings = true;
             }
-            Msg::CloseSettings(saved) => {
-                if saved {
-                    if let Err(err) = config::save(&self.draft) {
-                        self.settings_note = err;
-                        return;
+            Msg::CloseSettings(_) if self.saving_settings || !self.show_settings => {}
+            Msg::CloseSettings(false) => self.show_settings = false,
+            Msg::CloseSettings(true) => {
+                let draft = self.draft.clone();
+                let reconfigure = self.settings.use_system_proxy || draft.use_system_proxy;
+                self.saving_settings = true;
+                context.spawn_background(move |_| {
+                    Msg::SettingsSaved(config::save(&draft).map(|_| {
+                        let proxy = if draft.use_system_proxy { net::system_proxy() } else { None };
+                        let active = proxy.is_some();
+                        if reconfigure { net::configure(proxy); }
+                        (draft, active)
+                    }))
+                });
+            }
+            Msg::SettingsSaved(result) => {
+                self.saving_settings = false;
+                match result {
+                    Ok((settings, active)) => {
+                        self.status = match (settings.use_system_proxy, active) {
+                            (true, true) => "设置已保存 · 已启用系统代理",
+                            (true, false) => "设置已保存 · 未检测到系统代理，使用直连",
+                            _ => "设置已保存",
+                        }.into();
+                        self.settings = settings;
+                        download::global_limit(self.settings.limit_mib);
+                        self.show_settings = false;
+                        self.start_pending(context);
                     }
-                    self.settings = self.draft.clone();
-                    download::global_limit(self.settings.limit_mib);
-                    self.apply_proxy();
-                    self.start_pending(context);
+                    Err(err) => self.settings_note = err,
                 }
-                self.show_settings = false;
             }
             Msg::SetDir(dir) => self.draft.download_dir = dir,
             Msg::SetConns(value) => {
@@ -1027,6 +1048,11 @@ impl Component for AppState {
                 .backdrop(WindowBackdrop::Mica)
                 .client_size(1120.0, 780.0),
         );
+
+        // Render only the settings page. The download engine and queue stay alive.
+        if self.show_settings {
+            return self.settings_page(context);
+        }
 
         let device_items: Vec<KeyedView> = self
             .device_view
@@ -1311,9 +1337,6 @@ impl Component for AppState {
             KeyedView::new("tasks", Border::new().grid_row(2).content(tasks_panel)),
         ];
 
-        if self.show_settings {
-            children.push(KeyedView::new("settings", self.settings_overlay(context)));
-        }
         if let Some((title, text)) = &self.changelog {
             children.push(KeyedView::new(
                 "changelog",
@@ -1335,90 +1358,73 @@ impl Component for AppState {
 }
 
 impl AppState {
-    fn apply_proxy(&mut self) {
-        if self.settings.use_system_proxy {
-            match net::system_proxy() {
-                Some(url) => {
-                    net::configure(Some(url.clone()));
-                    self.status = format!("设置已保存 · 代理 {url}");
-                }
-                None => {
-                    net::configure(None);
-                    self.status = "设置已保存 · 未检测到系统代理，已改回直连".into();
-                }
-            }
-        } else {
-            net::configure(None);
-            self.status = "设置已保存".into();
-        }
-    }
-
-    fn settings_overlay(&self, context: &mut ViewContext<Self>) -> View {
+    fn settings_page(&self, context: &mut ViewContext<Self>) -> View {
+        let editable = !self.saving_settings;
         let content = StackPanel::new().spacing(10.0).children((
             TextBlock::new()
                 .text("设置")
-                .font_size(22.0)
+                .font_size(28.0)
                 .font_weight(FontWeight::BOLD),
             TextBlock::new().text("下载目录"),
-            TextBox::new()
+            TextBox::new().is_enabled(editable)
                 .text(self.draft.download_dir.clone())
                 .on_text_changed(context.callback(Msg::SetDir)),
             TextBlock::new().text("每个任务的连接数上限（1–64）"),
-            NumberBox::new()
+            NumberBox::new().is_enabled(editable)
                 .value(self.draft.connections as f64)
                 .minimum(1.0)
                 .maximum(64.0)
                 .on_value_changed(context.callback(Msg::SetConns)),
             TextBlock::new().text("同时下载的任务数（1–5）"),
-            NumberBox::new()
+            NumberBox::new().is_enabled(editable)
                 .value(self.draft.max_tasks as f64)
                 .minimum(1.0)
                 .maximum(5.0)
                 .on_value_changed(context.callback(Msg::SetMaxTasks)),
             StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                 TextBlock::new().text("全局限速 MiB/s（0 不限速）"),
-                NumberBox::new().width(140.0).minimum(0.0).maximum(10240.0)
+                NumberBox::new().is_enabled(editable).width(140.0).minimum(0.0).maximum(10240.0)
                     .value(self.draft.limit_mib as f64)
                     .on_value_changed(context.callback(Msg::GlobalLimit)),
             )),
-            CheckBox::new()
+            CheckBox::new().is_enabled(editable)
                 .is_checked(self.draft.use_system_proxy)
                 .on_is_checked_changed(context.callback(Msg::SetProxy))
-                .content("使用 Windows 系统代理（Clash / v2ray 等）"),
+                .content("使用 Windows 系统代理"),
             TextBlock::new()
                 .text(if self.settings_note.is_empty() { "清除缓存只移除目录和历史数据，保留固件与下载进度。" } else { &self.settings_note })
                 .text_wrapping(TextWrapping::Wrap)
-                .font_size(11.0)
-                .foreground(Brush::Solid(MUTED)),
+                .font_size(13.0),
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.0)
                 .children((
-                    Button::new()
+                    Button::new().is_enabled(editable)
                         .style(ButtonStyle::Accent)
                         .on_click(context.callback(|_: ()| Msg::CloseSettings(true)))
-                        .content("保存"),
-                    Button::new()
+                        .content(if editable { "保存" } else { "保存中…" }),
+                    Button::new().is_enabled(editable)
                         .on_click(context.callback(|_: ()| Msg::CloseSettings(false)))
                         .content("取消"),
-                    Button::new().is_enabled(!self.loading)
+                    Button::new().is_enabled(editable && !self.loading)
                         .on_click(context.callback(|_: ()| Msg::ClearCache)).content("清除缓存"),
                 )),
         ));
 
-        Grid::new()
-            .grid_row_span(3)
-            .background(Brush::Solid(SHADE))
-            .children((Border::new()
-                .width(520.0)
-                .horizontal_alignment(HorizontalAlignment::Center)
+        ScrollViewer::new().content(
+            Border::new()
+                .padding(Thickness::uniform(24.0))
+                .max_width(660.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
                 .vertical_alignment(VerticalAlignment::Center)
-                .background(Brush::Theme(ThemeBrush::SolidBackground))
-                .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-                .border_thickness(Thickness::uniform(1.0))
-                .corner_radius(CornerRadius::uniform(10.0))
-                .padding(Thickness::uniform(20.0))
-                .content(content),))
+                .content(Border::new()
+                    .background(Brush::Theme(ThemeBrush::CardBackground))
+                    .border_brush(Brush::Theme(ThemeBrush::CardStroke))
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(12.0))
+                    .padding(Thickness::uniform(24.0))
+                    .content(content)),
+        )
     }
 
     fn changelog_overlay(
