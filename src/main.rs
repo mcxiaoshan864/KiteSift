@@ -4,6 +4,7 @@ mod cache;
 mod catalog;
 mod config;
 mod download;
+mod device_rows;
 mod logger;
 mod net;
 mod queue;
@@ -120,7 +121,7 @@ struct AppState {
     roms: Vec<Rom>,
     device_index: Option<usize>,
     rom_key: Option<RomKey>,
-    device_view: Vec<usize>,
+    device_view: device_rows::DeviceRows,
     rom_view: Vec<usize>,
 
     search: String,
@@ -160,7 +161,7 @@ enum Msg {
     ClearCache,
     Cleared(Result<(), String>),
     RetryHistory,
-    SelectDevice(Option<usize>),
+    SelectDevice(u64, Option<usize>),
     History(u64, usize, catalog::Source, Result<cache::Entry<Vec<Rom>>, String>),
     SelectRom(Option<usize>, Option<RomKey>),
     Search(String),
@@ -264,7 +265,7 @@ impl AppState {
         } else {
             CATEGORIES.get(self.category - 1).copied()
         };
-        self.device_view = self
+        let indices = self
             .devices
             .iter()
             .enumerate()
@@ -277,6 +278,7 @@ impl AppState {
             })
             .map(|(index, _)| index)
             .collect();
+        self.device_view.replace(indices);
     }
 
     fn rebuild_roms(&mut self) {
@@ -624,7 +626,7 @@ impl Component for AppState {
             roms: Vec::new(),
             device_index: None,
             rom_key: None,
-            device_view: Vec::new(),
+            device_view: Default::default(),
             rom_view: Vec::new(),
             search: String::new(),
             category: 0,
@@ -716,7 +718,7 @@ impl Component for AppState {
                     self.version_query.clear();
                     self.refresh_options();
                     self.rebuild_roms();
-                    self.device_index = self.device_view.first().copied();
+                    self.device_index = self.device_view.indices.first().copied();
                 }
                 if mode == Mode::Snapshot && data.expired {
                     self.load_catalog(Mode::Normal, context);
@@ -742,8 +744,9 @@ impl Component for AppState {
                 self.status = if self.devices.is_empty() { "请检查网络后刷新" } else { "已保留当前列表" }.into();
                 if mode == Mode::Force { self.spawn_history(Mode::Force, context); }
             }
-            Msg::SelectDevice(position) => {
-                let target = position.and_then(|p| self.device_view.get(p).copied());
+            Msg::SelectDevice(revision, position) => {
+                let Some(index) = self.device_view.resolve(revision, position) else { return };
+                let target = Some(index);
                 if target == self.device_index && !self.roms.is_empty() {
                     return;
                 }
@@ -1027,6 +1030,7 @@ impl Component for AppState {
 
         let device_items: Vec<KeyedView> = self
             .device_view
+            .indices
             .iter()
             .map(|index| {
                 let device = &self.devices[*index];
@@ -1038,13 +1042,10 @@ impl Component for AppState {
             })
             .collect();
 
-        let selected_position = self
-            .device_index
-            .and_then(|index| self.device_view.iter().position(|i| *i == index));
-
+        let revision = self.device_view.revision;
         let device_list = ListView::new()
-            .selected_index(selected_position)
-            .on_selection_changed(context.callback(Msg::SelectDevice))
+            .selected_index(self.device_view.selected_row(self.device_index))
+            .on_selection_changed(context.callback(move |row| Msg::SelectDevice(revision, row)))
             .collection_slot(ListViewSlot::Items, device_items);
 
         let search = TextBox::new()
@@ -1073,14 +1074,17 @@ impl Component for AppState {
                 GridLength::STAR,
             ])
             .row_spacing(8.0)
-            .children((
-                TextBlock::new()
-                    .text(format!("机型 · {}", self.device_view.len()))
-                    .grid_row(0),
-                Border::new().grid_row(1).content(category_combo),
-                search.grid_row(2),
-                Border::new().grid_row(3).content(device_list),
-            ));
+            // A wider filter can move the selected row past the old item count.
+            // Mount a fresh ListView for that snapshot, keeping the TextBox alive.
+            .keyed_children([
+                KeyedView::new("count", TextBlock::new()
+                    .text(format!("机型 · {}", self.device_view.indices.len()))
+                    .grid_row(0)),
+                KeyedView::new("category", Border::new().grid_row(1).content(category_combo)),
+                KeyedView::new("search", search.grid_row(2)),
+                KeyedView::new(format!("devices-{revision}"),
+                    Border::new().grid_row(3).content(device_list)),
+            ]);
 
         let region_items: Vec<String> = std::iter::once("全部地区".to_string())
             .chain(self.region_options.iter().cloned())
