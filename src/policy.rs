@@ -8,6 +8,7 @@ struct Route {
     busy: usize,
     failures: u32,
     retry_after: Instant,
+    slow_samples: u8,
 }
 
 pub(super) struct Scheduler {
@@ -16,6 +17,7 @@ pub(super) struct Scheduler {
     max: usize,
     successes: usize,
     warmup: bool,
+    preferred: Option<usize>,
 }
 
 impl Scheduler {
@@ -26,6 +28,7 @@ impl Scheduler {
                 busy: 0,
                 failures: 0,
                 retry_after: Instant::now(),
+                slow_samples: 0,
             })
             .collect();
         Self {
@@ -34,7 +37,13 @@ impl Scheduler {
             max,
             successes: 0,
             warmup: true,
+            preferred: None,
         }
+    }
+
+    pub fn prefer(mut self, route: Option<usize>) -> Self {
+        self.preferred = route;
+        self
     }
 
     pub fn limit(&self) -> usize {
@@ -53,7 +62,7 @@ impl Scheduler {
             let available = r.retry_after <= now;
             let fast = r.speed >= best * if tail { 0.5 } else { 0.10 };
             let rate = r.speed / (1 + r.busy) as f64 / (1 + r.failures) as f64;
-            (available, Some(i) != previous, fast, rate as u64)
+            (available, Some(i) != previous, Some(i) == self.preferred, fast, rate as u64)
         };
         let (i, _) = self
             .routes
@@ -66,9 +75,25 @@ impl Scheduler {
     }
 
     pub fn finish(&mut self, i: usize, speed: Option<f64>) {
+        let now = Instant::now();
+        let alternative = self.routes.iter().enumerate()
+            .filter(|(j, r)| *j != i && r.retry_after <= now)
+            .map(|(_, r)| r.speed)
+            .fold(0., f64::max);
         let r = &mut self.routes[i];
         r.busy -= 1;
         if let Some(speed) = speed {
+            // Use sustained block throughput instead of issuing extra sample
+            // requests. After a cool-down the route competes again.
+            if self.preferred.is_none() && speed * 4. < alternative {
+                r.slow_samples += 1;
+                if r.slow_samples >= 3 {
+                    r.retry_after = now + Duration::from_secs(15);
+                    r.slow_samples = 0;
+                }
+            } else {
+                r.slow_samples = 0;
+            }
             r.speed = r.speed * 0.65 + speed.max(1.) * 0.35;
             r.failures = r.failures.saturating_sub(1);
             self.successes += 1;
@@ -168,6 +193,22 @@ pub fn global_limit(mib: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preferred_host_fails_over_and_auto_routes_avoid_sustained_slowdowns() {
+        let mut manual = Scheduler::new([900.,100.].into_iter(), 4).prefer(Some(1));
+        let choice = manual.pick(None, false);
+        assert_eq!(choice, 1);
+        manual.finish(choice, None);
+        assert_eq!(manual.pick(Some(choice), false), 0);
+        let mut auto = Scheduler::new([800., 700.].into_iter(), 4);
+        for _ in 0..3 {
+            auto.routes[0].busy += 1;
+            auto.finish(0, Some(80.));
+        }
+        assert!(auto.routes[0].retry_after > Instant::now());
+        assert_eq!(auto.pick(None, false), 1);
+    }
+
     #[test]
     fn scheduling_prefers_fast_sources_and_backs_off() {
         let mut s = Scheduler::new([1000., 400., 20.].into_iter(), 8);

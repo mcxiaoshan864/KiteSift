@@ -41,7 +41,17 @@ struct Meta {
     done: Vec<u64>,
 }
 
+struct RouteStats {
+    label: String,
+    bytes: Arc<AtomicU64>,
+    last: u64,
+    sampled: Instant,
+    rate: f64,
+}
+
 pub struct Progress {
+    routes: Mutex<Vec<RouteStats>>,
+    preferred: Mutex<Option<String>>,
     pub received: AtomicU64,
     pub limit: Limiter,
     pub total: AtomicU64,
@@ -55,6 +65,8 @@ pub struct Progress {
 impl Progress {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            routes: Mutex::new(Vec::new()),
+            preferred: Mutex::new(None),
             received: AtomicU64::new(0),
             limit: Limiter::new(),
             total: AtomicU64::new(0),
@@ -64,6 +76,31 @@ impl Progress {
             host: Mutex::new(String::new()),
             phase: Mutex::new("连接中".into()),
         })
+    }
+
+    pub fn prepare(&self, host: Option<String>) {
+        *self.preferred.lock().unwrap() = host.filter(|h| net::CDN_HOSTS.contains(&h.as_str()));
+        self.routes.lock().unwrap().clear();
+        self.host.lock().unwrap().clear();
+        self.set_phase("连接中");
+    }
+
+    pub fn sample_routes(&self) {
+        let now = Instant::now();
+        for line in self.routes.lock().unwrap().iter_mut() {
+            let current = line.bytes.load(Relaxed);
+            let dt = now.duration_since(line.sampled).as_secs_f64();
+            if dt < 0.2 { continue; }
+            line.rate = current.saturating_sub(line.last) as f64 / dt / 1048576.;
+            line.sampled = now;
+            line.last = current;
+        }
+    }
+
+    pub fn route_summary(&self) -> String {
+        self.routes.lock().unwrap().iter().map(|r| {
+            format!("{}  {:.1} MiB/s", r.label, r.rate)
+        }).collect::<Vec<_>>().join("     ")
     }
 
     fn interruption(&self) -> Option<Outcome> {
@@ -220,6 +257,9 @@ fn strong_etag(response: &Response) -> Option<String> {
 
 #[derive(Debug)]
 struct Source {
+    bytes: Arc<AtomicU64>,
+    latency_ms: u128,
+    preferred: bool,
     url: String,
     total: u64,
     ranged: bool,
@@ -236,6 +276,7 @@ fn probe(url: &str) -> Option<Source> {
         .header(RANGE, format!("bytes=0-{}", SAMPLE - 1))
         .send()
         .ok()?;
+    let latency_ms = start.elapsed().as_millis();
     let ranged = response.status() == StatusCode::PARTIAL_CONTENT;
     let total = if ranged {
         let range = ByteRange::parse(response.headers().get(CONTENT_RANGE)?.to_str().ok()?)?;
@@ -265,6 +306,7 @@ fn probe(url: &str) -> Option<Source> {
         return None;
     }
     Some(Source {
+        latency_ms, bytes: Arc::default(), preferred: false,
         url: response.url().to_string(),
         total,
         ranged,
@@ -289,6 +331,7 @@ fn select_sources(
     previous: Option<&Meta>,
     progress: &Progress,
 ) -> Vec<Source> {
+    let preferred = progress.preferred.lock().unwrap().clone();
     let mut pool = Vec::new();
     for candidate in candidates {
         for raw in net::mirror_candidates(candidate) {
@@ -318,7 +361,9 @@ fn select_sources(
         match receive.recv_timeout(wait.min(Duration::from_millis(200))) {
             Ok(source) => {
                 sources.push(source);
-                if ready_for_transfer(&sources, md5.is_some(), previous) {
+                if ready_for_transfer(&sources, md5.is_some(), previous)
+                    && preferred.as_ref().is_none_or(|wanted| sources.iter().any(|s|
+                        net::host_of(&s.url) == Some(wanted.as_str()))) {
                     deadline = deadline.min(Instant::now() + Duration::from_millis(350));
                 }
             }
@@ -337,6 +382,14 @@ fn select_sources(
             }
         }
     }
+    rank_sources(&mut sources, preferred.as_deref(), md5, previous);
+    sources
+}
+
+fn rank_sources(sources: &mut Vec<Source>, preferred: Option<&str>, md5: Option<&str>, previous: Option<&Meta>) {
+    for s in sources.iter_mut() {
+        s.preferred = preferred.is_some() && net::host_of(&s.url) == preferred;
+    }
     sources.sort_by(|a, b| {
         let ranges = |source: &Source| source.ranged && (md5.is_some() || source.etag.is_some());
         let resumes = |source: &Source| {
@@ -350,6 +403,7 @@ fn select_sources(
         resumes(b)
             .cmp(&resumes(a))
             .then_with(|| ranges(b).cmp(&ranges(a)))
+            .then_with(|| b.preferred.cmp(&a.preferred))
             .then_with(|| b.speed.total_cmp(&a.speed))
     });
     if let Some(first) = sources.first() {
@@ -364,7 +418,6 @@ fn select_sources(
             sources.truncate(1);
         }
     }
-    sources
 }
 
 // A network interruption can be retried. A failed disk write must stop the transfer.
@@ -481,6 +534,7 @@ impl Transfer<'_> {
                     copy_body(
                         response, self.file, range.start, range.len(), self.progress, || self.stopped(),
                         |size| {
+                            source.bytes.fetch_add(size, Relaxed);
                             counted += size;
                             self.progress.done.fetch_add(size, Relaxed);
                         },
@@ -644,7 +698,8 @@ impl Segments<'_> {
             identity: &self.identity,
             progress: self.progress,
             stop: AtomicBool::new(false),
-            scheduler: Mutex::new(Scheduler::new(self.sources.iter().map(|s| s.speed), self.workers)),
+            scheduler: Mutex::new(Scheduler::new(self.sources.iter().map(|s| s.speed), self.workers)
+                .prefer(self.sources.iter().position(|s| s.preferred))),
         };
         let result = thread::scope(|scope| {
             let mut handles = Vec::new();
@@ -760,6 +815,7 @@ fn single_attempt(source: &Source, file: &File, progress: &Progress) -> Result<(
     copy_body(
         response, file, 0, source.total, progress, || progress.interruption().is_some(),
         |size| {
+            source.bytes.fetch_add(size, Relaxed);
             progress.done.fetch_add(size, Relaxed);
         },
     )
@@ -861,6 +917,15 @@ pub fn run(
         return finish_interruption(&target, outcome);
     }
     let first = sources.first().ok_or("没有可用的官方固件下载线路")?;
+    *progress.routes.lock().unwrap() = sources.iter().map(|s| {
+        let name = net::host_of(&s.url).unwrap_or("").split('.').next().unwrap_or("");
+        let name = if name.starts_with("bkt-") { "OSS" } else { name };
+        let protocol = if s.url.starts_with("http://") { " HTTP" } else { "" };
+        RouteStats {
+            label: format!("{name}{protocol} · {} ms", s.latency_ms),
+            bytes: Arc::clone(&s.bytes), last: 0, sampled: Instant::now(), rate: 0.,
+        }
+    }).collect();
     let total = first.total;
     let identity = md5.clone().map(Identity::Md5).or_else(|| {
         first.etag.clone().map(|value| Identity::Etag { url: first.url.clone(), value })
@@ -931,8 +996,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manual_preference_never_replaces_a_matching_etag_checkpoint() {
+        let source = |host: &str| Source {
+            bytes: Arc::default(), latency_ms: 0, preferred: false,
+            url: format!("https://{host}/rom.zip"), total: 1024, ranged: true,
+            speed: 100., etag: Some("tag".into()),
+        };
+        let mut items = vec![source("a"), source("b")];
+        rank_sources(&mut items, Some("b"), Some("md5"), None);
+        assert_eq!(net::host_of(&items[0].url), Some("b"));
+        let previous = Meta {
+            identity: Identity::Etag { url: source("a").url, value: "tag".into() },
+            size: 1024, block: 512, done: vec![0],
+        };
+        rank_sources(&mut items, Some("b"), None, Some(&previous));
+        assert_eq!(items.len(), 1);
+        assert_eq!(net::host_of(&items[0].url), Some("a"));
+    }
+
+    #[test]
     fn early_start_needs_distinct_compatible_ranges() {
         let source = |url: &str, total, ranged| Source {
+            bytes: Arc::default(), latency_ms: 0, preferred: false,
             url: url.into(), total, ranged, speed: 100., etag: None,
         };
         let mut routes = vec![source("a", 1024, true), source("a", 1024, true),
@@ -983,7 +1068,7 @@ mod tests {
         file.set_len(total).unwrap();
         let progress = Progress::new();
         progress.limit.set(2);
-        let sources = [Source {url, total, speed:1., ranged:true, etag:None}];
+        let sources = [Source {bytes: Arc::default(), latency_ms: 0, preferred: false, url, total, speed:1., ranged:true, etag:None}];
         let start = Instant::now();
         Segments { target:&target, file:&file, sources:&sources, progress:&progress,
             identity: Identity::Md5(hash.clone()), block, workers:4 }

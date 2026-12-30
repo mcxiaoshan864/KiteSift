@@ -8,6 +8,7 @@ mod device_rows;
 mod logger;
 mod net;
 mod queue;
+mod settings_page;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,7 +25,6 @@ use windows_reactor::*;
 const APP_NAME: &str = "拾包鸢 KiteSift";
 const WINDOW_TITLE: &str = concat!("拾包鸢 KiteSift · 固件下载器 v", env!("CARGO_PKG_VERSION"));
 
-const CARD: Color = Color::argb(26, 255, 255, 255);
 const SHADE: Color = Color::argb(140, 0, 0, 0);
 
 struct Stats {
@@ -33,13 +33,14 @@ struct Stats {
     previous: u64,
     speed: f64,
     peak: f64,
+    history: [f64; 30],
     average: f64,
 }
 
 impl Default for Stats {
     fn default() -> Self {
         let now = Instant::now();
-        Self { started: now, sample: now, previous: 0, speed: 0., peak: 0., average: 0. }
+        Self { started: now, sample: now, previous: 0, history: [0.; 30], speed: 0., peak: 0., average: 0. }
     }
 }
 
@@ -48,6 +49,8 @@ impl Stats {
         let elapsed = now.duration_since(self.sample).as_secs_f64();
         if elapsed < 0.2 { return; }
         self.speed = received.saturating_sub(self.previous) as f64 / elapsed;
+        self.history.rotate_left(1);
+        self.history[29] = self.speed;
         self.peak = self.peak.max(self.speed);
         self.average = received as f64 / now.duration_since(self.started).as_secs_f64();
         self.previous = received;
@@ -183,11 +186,13 @@ enum Msg {
     ShowLog,
     OpenSettings,
     CloseSettings(bool),
-    SettingsSaved(Result<(Settings, bool), String>),
+    SettingsSaved(Result<Settings, String>),
     SetDir(String),
     SetConns(Option<f64>),
     SetMaxTasks(Option<f64>),
-    SetProxy(bool),
+    Theme(Option<usize>),
+    Route(Option<usize>),
+    Favorite,
     GlobalLimit(Option<f64>),
     TaskLimit(u64, Option<f64>),
     CloseChangelog,
@@ -259,6 +264,17 @@ mod tests {
 }
 
 impl AppState {
+    fn remember_selection(&mut self) {
+        if self.show_settings { return; }
+        let Some(i) = self.device_index else { return };
+        let device = &self.devices[i].base;
+        if self.settings.last_device.as_ref() == Some(device)
+            && self.settings.last_region == self.region { return; }
+        self.settings.last_device = Some(device.clone());
+        self.settings.last_region.clone_from(&self.region);
+        if let Err(e) = config::save(&self.settings) { self.status = e; }
+    }
+
     fn rebuild_devices(&mut self) {
         let query = self.search.to_lowercase();
         let category = if self.category == 0 {
@@ -266,7 +282,7 @@ impl AppState {
         } else {
             CATEGORIES.get(self.category - 1).copied()
         };
-        let indices = self
+        let mut indices: Vec<usize> = self
             .devices
             .iter()
             .enumerate()
@@ -279,6 +295,7 @@ impl AppState {
             })
             .map(|(index, _)| index)
             .collect();
+        indices.sort_by_key(|&i| !self.settings.favorites.contains(&self.devices[i].base));
         self.device_view.replace(indices);
     }
 
@@ -346,6 +363,7 @@ impl AppState {
             }
             let Some(dest) = task.dest.clone() else { continue };
             let (id, urls, md5) = (task.id, task.urls.clone(), task.md5.clone());
+            task.progress.prepare(self.settings.preferred_host.clone());
             task.progress.paused.store(false, Ordering::Relaxed);
             task.progress.cancel.store(false, Ordering::Relaxed);
             task.progress.received.store(0, Ordering::Relaxed);
@@ -532,6 +550,14 @@ impl AppState {
             TaskState::Failed(err) => format!("失败：{err}"),
         };
 
+        let route_summary = if task.state.active() { task.progress.route_summary() } else { String::new() };
+        let graph = StackPanel::new().orientation(Orientation::Horizontal).spacing(2.)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children(task.stats.history.map(|rate| {
+                Border::new().width(3.).height(2. + 16. * rate / task.stats.peak.max(1.))
+                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .background(Brush::Theme(ThemeBrush::Accent))
+            }));
         let toggle_label = task.state.toggle_label();
         let id = task.id;
         let toggle = Button::new()
@@ -560,11 +586,14 @@ impl AppState {
                     TextBlock::new().text(phase).font_size(12.0),
                 )),
             ProgressBar::new().maximum(100.0).value(percent.min(100.0)),
-            TextBlock::new().font_size(12.0).text(format!(
+            StackPanel::new().orientation(Orientation::Horizontal).spacing(10.).children((
+                graph,
+                TextBlock::new().font_size(12.0).text(format!(
                 "本次平均 {:.1} MiB/s · 峰值 {:.1} MiB/s · 剩余 {} · {}",
                 task.stats.average / 1048576., task.stats.peak / 1048576.,
                 task.stats.eta(done, total), task.progress.host()
-            )),
+            )))),
+            TextBlock::new().font_size(12.).text(route_summary).text_wrapping(TextWrapping::Wrap),
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.0)
@@ -615,11 +644,6 @@ impl Component for AppState {
             Ok((lock, tasks)) => (tasks, Some(lock), None),
             Err(e) => (Vec::new(), None, Some(format!("本次不保存队列 · {e}"))),
         };
-        net::configure(if settings.use_system_proxy {
-            net::system_proxy()
-        } else {
-            None
-        });
         context.spawn_background(|_| Msg::Loaded(Mode::Snapshot, catalog::load(Mode::Snapshot)));
         Self {
             devices: Vec::new(),
@@ -720,13 +744,19 @@ impl Component for AppState {
                     self.version_query.clear();
                     self.refresh_options();
                     self.rebuild_roms();
-                    self.device_index = self.device_view.indices.first().copied();
+                    self.device_index = self.device_view.indices.iter().copied()
+                        .find(|&i| Some(&self.devices[i].base) == self.settings.last_device.as_ref())
+                        .or_else(|| self.device_view.indices.first().copied());
                 }
                 if mode == Mode::Snapshot && data.expired {
                     self.load_catalog(Mode::Normal, context);
                 }
                 if self.device_index.is_some() {
                     self.combine_versions();
+                    if !retained && self.region_options.contains(&self.settings.last_region) {
+                        self.region.clone_from(&self.settings.last_region);
+                        self.rebuild_roms();
+                    }
                     if !retained || mode == Mode::Force {
                         self.spawn_history(if mode == Mode::Force { Mode::Force } else { Mode::Normal }, context);
                     }
@@ -764,6 +794,11 @@ impl Component for AppState {
                 self.version_query.clear();
                 self.refresh_options();
                 self.combine_versions();
+                if self.region_options.contains(&self.settings.last_region) {
+                    self.region.clone_from(&self.settings.last_region);
+                    self.rebuild_roms();
+                }
+                self.remember_selection();
                 self.spawn_history(Mode::Normal, context);
             }
             Msg::History(generation, slot, source, result) => {
@@ -801,6 +836,7 @@ impl Component for AppState {
                     .and_then(|p| self.region_options.get(p.wrapping_sub(1)).cloned())
                     .unwrap_or_default();
                 self.rebuild_roms();
+                self.remember_selection();
             }
             Msg::FilterMethod(position) => {
                 self.method = match position {
@@ -844,6 +880,7 @@ impl Component for AppState {
                 }
                 for task in self.tasks.iter_mut() {
                     if task.state.active() {
+                        task.progress.sample_routes();
                         task.stats.update(task.progress.received.load(Ordering::Relaxed), Instant::now());
                     } else {
                         task.stats.speed = 0.;
@@ -986,32 +1023,49 @@ impl Component for AppState {
             Msg::CloseSettings(false) => self.show_settings = false,
             Msg::CloseSettings(true) => {
                 let draft = self.draft.clone();
-                let reconfigure = self.settings.use_system_proxy || draft.use_system_proxy;
                 self.saving_settings = true;
                 context.spawn_background(move |_| {
-                    Msg::SettingsSaved(config::save(&draft).map(|_| {
-                        let proxy = if draft.use_system_proxy { net::system_proxy() } else { None };
-                        let active = proxy.is_some();
-                        if reconfigure { net::configure(proxy); }
-                        (draft, active)
-                    }))
+                    Msg::SettingsSaved(config::save(&draft).map(|_| draft))
                 });
             }
             Msg::SettingsSaved(result) => {
                 self.saving_settings = false;
                 match result {
-                    Ok((settings, active)) => {
-                        self.status = match (settings.use_system_proxy, active) {
-                            (true, true) => "设置已保存 · 已启用系统代理",
-                            (true, false) => "设置已保存 · 未检测到系统代理，使用直连",
-                            _ => "设置已保存",
-                        }.into();
+                    Ok(settings) => {
+                        self.status = "设置已保存".into();
                         self.settings = settings;
                         download::global_limit(self.settings.limit_mib);
                         self.show_settings = false;
                         self.start_pending(context);
                     }
                     Err(err) => self.settings_note = err,
+                }
+            }
+            Msg::Theme(Some(i)) if self.show_settings => {
+                self.draft.theme = match i {
+                    1 => config::Theme::Light,
+                    2 => config::Theme::Dark,
+                    _ => config::Theme::System,
+                };
+            }
+            Msg::Route(Some(i)) if self.show_settings => {
+                self.draft.preferred_host = i.checked_sub(1)
+                    .and_then(|idx| net::CDN_HOSTS.get(idx)).map(|s| s.to_string());
+            }
+            Msg::Theme(_) | Msg::Route(_) => {}
+            Msg::Favorite => {
+                let Some(idx) = self.device_index else { return };
+                let mut next = self.settings.clone();
+                let code = self.devices[idx].base.clone();
+                if !next.favorites.remove(&code) { next.favorites.insert(code.clone()); }
+                next.last_device = Some(code);
+                next.last_region = self.region.clone();
+                match config::save(&next) {
+                    Ok(()) => {
+                        self.settings = next;
+                        self.rebuild_devices();
+                    }
+                    Err(err) => self.status = err,
                 }
             }
             Msg::SetDir(dir) => self.draft.download_dir = dir,
@@ -1036,15 +1090,20 @@ impl Component for AppState {
                 }
             }
             Msg::TaskLimit(_, None) | Msg::GlobalLimit(None) => {}
-            Msg::SetProxy(enabled) => self.draft.use_system_proxy = enabled,
             Msg::CloseChangelog => self.changelog = None,
         }
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
         context.window_title(WINDOW_TITLE);
+        let theme = if self.show_settings { self.draft.theme } else { self.settings.theme };
         context.window_visuals(
             WindowVisuals::new()
+                .theme(match theme {
+                    config::Theme::System => WindowTheme::System,
+                    config::Theme::Light => WindowTheme::Light,
+                    config::Theme::Dark => WindowTheme::Dark,
+                })
                 .backdrop(WindowBackdrop::Mica)
                 .client_size(1120.0, 780.0),
         );
@@ -1062,7 +1121,9 @@ impl Component for AppState {
                 let device = &self.devices[*index];
                 KeyedView::new(
                     format!("d:{}", device.base),
-                    TextBlock::new().text(format!("{}   ·   {}", device.name, device.base)),
+                    TextBlock::new().text(format!("{}{}   ·   {}",
+                        if self.settings.favorites.contains(&device.base) { "★  " } else { "" },
+                        device.name, device.base)),
                 )
                 
             })
@@ -1103,9 +1164,17 @@ impl Component for AppState {
             // A wider filter can move the selected row past the old item count.
             // Mount a fresh ListView for that snapshot, keeping the TextBox alive.
             .keyed_children([
-                KeyedView::new("count", TextBlock::new()
-                    .text(format!("机型 · {}", self.device_view.indices.len()))
-                    .grid_row(0)),
+                KeyedView::new("count", Grid::new().grid_row(0)
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .children((
+                        TextBlock::new().text(format!("机型 · {}", self.device_view.indices.len()))
+                            .vertical_alignment(VerticalAlignment::Center),
+                        Button::new().grid_column(1).is_enabled(self.device_index.is_some())
+                            .on_click(context.callback(|_: ()| Msg::Favorite))
+                            .content(if self.device_index.is_some_and(|i|
+                                self.settings.favorites.contains(&self.devices[i].base))
+                                { "★ 已收藏" } else { "☆ 收藏机型" }),
+                    ))),
                 KeyedView::new("category", Border::new().grid_row(1).content(category_combo)),
                 KeyedView::new("search", search.grid_row(2)),
                 KeyedView::new(format!("devices-{revision}"),
@@ -1295,7 +1364,7 @@ impl Component for AppState {
         };
 
         let tasks_panel = Grid::new()
-            .rows([GridLength::Auto, GridLength::Pixel(170.0)])
+            .rows([GridLength::Auto, GridLength::Pixel(190.0)])
             .row_spacing(6.0)
             .children((
                 TextBlock::new()
@@ -1304,7 +1373,7 @@ impl Component for AppState {
                     .grid_row(0),
                 Border::new()
                     .grid_row(1)
-                    .background(Brush::Solid(CARD))
+                    .background(Brush::Theme(ThemeBrush::CardBackground))
                     .corner_radius(CornerRadius::uniform(8.0))
                     .padding(Thickness::uniform(8.0))
                     .content(tasks_body),
@@ -1316,13 +1385,13 @@ impl Component for AppState {
             .children((
                 Border::new()
                     .grid_column(0)
-                    .background(Brush::Solid(CARD))
+                    .background(Brush::Theme(ThemeBrush::CardBackground))
                     .corner_radius(CornerRadius::uniform(8.0))
                     .padding(Thickness::uniform(12.0))
                     .content(left),
                 Border::new()
                     .grid_column(1)
-                    .background(Brush::Solid(CARD))
+                    .background(Brush::Theme(ThemeBrush::CardBackground))
                     .corner_radius(CornerRadius::uniform(8.0))
                     .padding(Thickness::uniform(12.0))
                     .content(right),
@@ -1358,75 +1427,6 @@ impl Component for AppState {
 }
 
 impl AppState {
-    fn settings_page(&self, context: &mut ViewContext<Self>) -> View {
-        let editable = !self.saving_settings;
-        let content = StackPanel::new().spacing(10.0).children((
-            TextBlock::new()
-                .text("设置")
-                .font_size(28.0)
-                .font_weight(FontWeight::BOLD),
-            TextBlock::new().text("下载目录"),
-            TextBox::new().is_enabled(editable)
-                .text(self.draft.download_dir.clone())
-                .on_text_changed(context.callback(Msg::SetDir)),
-            TextBlock::new().text("每个任务的连接数上限（1–64）"),
-            NumberBox::new().is_enabled(editable)
-                .value(self.draft.connections as f64)
-                .minimum(1.0)
-                .maximum(64.0)
-                .on_value_changed(context.callback(Msg::SetConns)),
-            TextBlock::new().text("同时下载的任务数（1–5）"),
-            NumberBox::new().is_enabled(editable)
-                .value(self.draft.max_tasks as f64)
-                .minimum(1.0)
-                .maximum(5.0)
-                .on_value_changed(context.callback(Msg::SetMaxTasks)),
-            StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
-                TextBlock::new().text("全局限速 MiB/s（0 不限速）"),
-                NumberBox::new().is_enabled(editable).width(140.0).minimum(0.0).maximum(10240.0)
-                    .value(self.draft.limit_mib as f64)
-                    .on_value_changed(context.callback(Msg::GlobalLimit)),
-            )),
-            CheckBox::new().is_enabled(editable)
-                .is_checked(self.draft.use_system_proxy)
-                .on_is_checked_changed(context.callback(Msg::SetProxy))
-                .content("使用 Windows 系统代理"),
-            TextBlock::new()
-                .text(if self.settings_note.is_empty() { "清除缓存只移除目录和历史数据，保留固件与下载进度。" } else { &self.settings_note })
-                .text_wrapping(TextWrapping::Wrap)
-                .font_size(13.0),
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(8.0)
-                .children((
-                    Button::new().is_enabled(editable)
-                        .style(ButtonStyle::Accent)
-                        .on_click(context.callback(|_: ()| Msg::CloseSettings(true)))
-                        .content(if editable { "保存" } else { "保存中…" }),
-                    Button::new().is_enabled(editable)
-                        .on_click(context.callback(|_: ()| Msg::CloseSettings(false)))
-                        .content("取消"),
-                    Button::new().is_enabled(editable && !self.loading)
-                        .on_click(context.callback(|_: ()| Msg::ClearCache)).content("清除缓存"),
-                )),
-        ));
-
-        ScrollViewer::new().content(
-            Border::new()
-                .padding(Thickness::uniform(24.0))
-                .max_width(660.0)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .vertical_alignment(VerticalAlignment::Center)
-                .content(Border::new()
-                    .background(Brush::Theme(ThemeBrush::CardBackground))
-                    .border_brush(Brush::Theme(ThemeBrush::CardStroke))
-                    .border_thickness(Thickness::uniform(1.0))
-                    .corner_radius(CornerRadius::uniform(12.0))
-                    .padding(Thickness::uniform(24.0))
-                    .content(content)),
-        )
-    }
-
     fn changelog_overlay(
         &self,
         title: &str,

@@ -1,6 +1,6 @@
 //! HTTP helpers: Xiaomi CDN mirrors, Referer header, tracker data fetch.
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub const REFERER: &str = "https://www.mi.com/";
@@ -25,21 +25,15 @@ const TRACKER_MIRRORS: &[&str] = &[
 
 type HttpClient = reqwest::blocking::Client;
 
-fn build_client(proxy: Option<&str>) -> HttpClient {
-    // With reqwest's blocking client this timeout applies to each streaming read.
-    // A slow transfer can keep making progress, but a stalled read cannot delay a pause indefinitely.
-    let mut builder = reqwest::blocking::Client::builder()
+fn direct_client(connect: u64, read: u64) -> Arc<HttpClient> {
+    Arc::new(reqwest::blocking::Client::builder()
+        .no_proxy()
         .http2_adaptive_window(true)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(connect))
+        .timeout(Duration::from_secs(read))
         .redirect(redirect_policy())
-        .user_agent(UA);
-    if let Some(url) = proxy {
-        if let Ok(proxy) = reqwest::Proxy::all(url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    builder.build().expect("http client")
+        .user_agent(UA)
+        .build().expect("http client"))
 }
 
 /// Parse a firmware URL before letting it determine the file name or the download host.
@@ -96,113 +90,14 @@ fn redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-static CLIENT: OnceLock<RwLock<Option<Arc<HttpClient>>>> = OnceLock::new();
-static PROBE: OnceLock<RwLock<Option<Arc<HttpClient>>>> = OnceLock::new();
-
-fn client_slot() -> &'static RwLock<Option<Arc<HttpClient>>> {
-    CLIENT.get_or_init(|| RwLock::new(None))
-}
-
-fn probe_slot() -> &'static RwLock<Option<Arc<HttpClient>>> {
-    PROBE.get_or_init(|| RwLock::new(None))
-}
-
-/// 按当前设置重建主客户端；proxy 为 None 时直连
-pub fn configure(proxy: Option<String>) {
-    let proxy = proxy.as_deref();
-    let main = Arc::new(build_client(proxy));
-    *client_slot().write().unwrap() = Some(main);
-    let mut probe = reqwest::blocking::Client::builder()
-        .http2_adaptive_window(true)
-        .timeout(Duration::from_secs(6))
-        .connect_timeout(Duration::from_secs(4))
-        .redirect(redirect_policy())
-        .user_agent(UA);
-    if let Some(url) = proxy {
-        if let Ok(p) = reqwest::Proxy::all(url) {
-            probe = probe.proxy(p);
-        }
-    }
-    *probe_slot().write().unwrap() = Some(Arc::new(probe.build().expect("probe client")));
-}
-
 pub fn client() -> Arc<HttpClient> {
-    if let Some(client) = client_slot().read().unwrap().as_ref() {
-        return Arc::clone(client);
-    }
-    configure(None);
-    Arc::clone(client_slot().read().unwrap().as_ref().expect("client"))
+    static CLIENT: OnceLock<Arc<HttpClient>> = OnceLock::new();
+    Arc::clone(CLIENT.get_or_init(|| direct_client(10, 15)))
 }
 
-/// Read the current user's manual proxy directly, without launching reg.exe.
-pub fn system_proxy() -> Option<String> {
-    use windows_sys::core::w;
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
-    };
-    let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
-    let mut enabled = 0u32;
-    let mut size = std::mem::size_of_val(&enabled) as u32;
-    // SAFETY: the key and value names are terminated UTF-16 strings, and each
-    // output buffer remains live with its byte capacity passed in size.
-    unsafe {
-        if RegGetValueW(HKEY_CURRENT_USER, key, w!("ProxyEnable"), RRF_RT_REG_DWORD,
-            std::ptr::null_mut(), (&raw mut enabled).cast(), &mut size) != 0 || enabled == 0 {
-            return None;
-        }
-    }
-    let mut buf = [0u16; 4096];
-    size = std::mem::size_of_val(&buf) as u32;
-    unsafe {
-        if RegGetValueW(HKEY_CURRENT_USER, key, w!("ProxyServer"), RRF_RT_REG_SZ,
-            std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) != 0 {
-            return None;
-        }
-    }
-    let end = buf.iter().position(|&c| c == 0)?;
-    proxy_address(&String::from_utf16(&buf[..end]).ok()?)
-}
-
-fn proxy_address(value: &str) -> Option<String> {
-    let value = value.trim();
-    let address = if value.contains('=') {
-        ["http", "https"].iter().find_map(|kind| {
-            value.split(';').find_map(|entry| {
-                let (name, addr) = entry.split_once('=')?;
-                (name.trim().eq_ignore_ascii_case(kind) && !addr.trim().is_empty())
-                    .then_some(addr.trim())
-            })
-        })?
-    } else {
-        value
-    };
-    if address.is_empty() { return None; }
-    let url = if address.contains("://") {
-        address.to_string()
-    } else {
-        format!("http://{address}")
-    };
-    reqwest::Proxy::all(&url).ok().map(|_| url)
-}
-
-#[test]
-fn parses_windows_proxy_settings() {
-    for value in ["127.0.0.1:7890", "http://127.0.0.1:7890",
-                  "https=other:8080; HTTP=127.0.0.1:7890", "https=127.0.0.1:7890"] {
-        assert_eq!(proxy_address(value).as_deref(), Some("http://127.0.0.1:7890"));
-    }
-    for value in ["", "http=;https=", "socks=localhost:1080", "bad host:abc"] {
-        assert_eq!(proxy_address(value), None);
-    }
-}
-
-/// 测速专用客户端：整体 6 秒超时，避免慢节点拖住启动
 pub fn probe_client() -> Arc<HttpClient> {
-    if let Some(client) = probe_slot().read().unwrap().as_ref() {
-        return Arc::clone(client);
-    }
-    configure(None);
-    Arc::clone(probe_slot().read().unwrap().as_ref().expect("probe"))
+    static PROBE: OnceLock<Arc<HttpClient>> = OnceLock::new();
+    Arc::clone(PROBE.get_or_init(|| direct_client(4, 6)))
 }
 
 pub fn fetch_text(url: &str) -> Result<String, String> {
@@ -242,7 +137,7 @@ pub fn url_path(url: &str) -> Option<String> {
 /// 这些主机上 http(80) 实测明显快于 https（cdnorg: 4.6 vs 1.9 MB/s）
 pub const HTTP_PREFERRED: &[&str] = &["cdnorg.d.miui.com", "bn.d.miui.com"];
 
-fn host_of(url: &str) -> Option<&str> {
+pub fn host_of(url: &str) -> Option<&str> {
     let rest = &url[url.find("://")? + 3..];
     Some(rest.split('/').next().unwrap_or(rest))
 }

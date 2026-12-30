@@ -4,6 +4,15 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Default, Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub download_dir: String,
@@ -11,9 +20,16 @@ pub struct Settings {
     #[serde(default)]
     pub limit_mib: u64,
     pub max_tasks: usize,
-    /// 走 Windows 系统代理（Clash / v2ray 等），默认关闭
     #[serde(default)]
-    pub use_system_proxy: bool,
+    pub theme: Theme,
+    #[serde(default)]
+    pub preferred_host: Option<String>,
+    #[serde(default)]
+    pub favorites: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub last_device: Option<String>,
+    #[serde(default)]
+    pub last_region: String,
 }
 
 impl Default for Settings {
@@ -23,7 +39,11 @@ impl Default for Settings {
             connections: 32,
             max_tasks: 2,
             limit_mib: 0,
-            use_system_proxy: false,
+            theme: Theme::System,
+            preferred_host: None,
+            favorites: Default::default(),
+            last_device: None,
+            last_region: String::new(),
         }
     }
 }
@@ -64,4 +84,20 @@ pub fn save(settings: &Settings) -> Result<(), String> {
             let _ = std::fs::remove_file(&tmp);
             format!("无法保存 {}：{e}", path.display())
         })
+}
+
+#[test]
+fn upgrades_old_settings_without_retaining_proxy() {
+    let mut settings: Settings = serde_json::from_str(
+        r#"{"download_dir":"D:/ROM","connections":9,"max_tasks":3,"use_system_proxy":true}"#
+    ).unwrap();
+    assert_eq!(settings.theme, Theme::System);
+    assert_eq!(settings.connections, 9);
+    settings.favorites.insert("vermeer".into());
+    settings.theme = Theme::Dark;
+    let json = serde_json::to_string(&settings).unwrap();
+    assert!(!json.contains("proxy"));
+    let saved: Settings = serde_json::from_str(&json).unwrap();
+    assert_eq!(saved.theme, Theme::Dark);
+    assert!(saved.favorites.contains("vermeer"));
 }
