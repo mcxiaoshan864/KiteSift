@@ -131,8 +131,8 @@ impl AppState {
                             )),
                             Button::new()
                                 .grid_column(1)
-                                .content("打开目录")
-                                .on_click(ctx.callback(move |_: ()| Msg::Folder(path.clone()))),
+                                .on_click(ctx.callback(move |_: ()| Msg::Folder(path.clone())))
+                                .content("打开目录"),
                         )),
                 )
             })
@@ -164,16 +164,16 @@ impl AppState {
                                 Button::new()
                                     .grid_column(1)
                                     .is_enabled(!rows.is_empty())
+                                    .on_click(ctx.callback(|_: ()| Msg::ClearRecords))
                                     .content(if self.confirm_clear {
                                         "确认清空"
                                     } else {
                                         "清空记录"
-                                    })
-                                    .on_click(ctx.callback(|_: ()| Msg::ClearRecords)),
+                                    }),
                                 Button::new()
                                     .grid_column(2)
-                                    .content("返回")
-                                    .on_click(ctx.callback(|_: ()| Msg::Records(false))),
+                                    .on_click(ctx.callback(|_: ()| Msg::Records(false)))
+                                    .content("返回"),
                             )),
                         TextBlock::new()
                             .grid_row(1)
@@ -273,4 +273,21 @@ fn watch_does_not_regress_on_stale_catalog() {
     assert!(!w.unread);
     w.observe("CN".into(), "2027-01-01", "D");
     assert!(w.unread);
+}
+
+#[test]
+fn activity_round_trip_and_clear_keep_unread_state() {
+    let mut a = Activity::default();
+    for n in 0..101 {
+        a.add(n.to_string(), PathBuf::from(format!("D:/固件/{n}.zip")));
+    }
+    a.watches.entry("test".into()).or_default().unread = true;
+    let mut restored: Activity = serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
+    assert_eq!(restored.completed.len(), 100);
+    assert_eq!(restored.completed[0].title, "100");
+    assert_eq!(restored.completed[99].title, "1");
+    restored.completed.clear();
+    assert!(restored.unread("test"));
+    assert!(restored.read("test"));
+    assert!(!restored.read("test"));
 }
