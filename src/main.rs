@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cache;
+mod activity;
 mod catalog;
 mod config;
 mod download;
@@ -118,6 +119,13 @@ impl TaskState {
 }
 
 struct AppState {
+    activity: activity::Activity,
+    activity_error: Option<String>,
+    records: bool,
+    confirm_clear: bool,
+    checking: bool,
+    update_hint: String,
+    available: bool,
     devices: Vec<Device>,
     cached: HashMap<String, Vec<Rom>>,
     roms: Vec<Rom>,
@@ -159,6 +167,13 @@ struct AppState {
 }
 
 enum Msg {
+    Records(bool),
+    ClearRecords,
+    Folder(PathBuf),
+    CheckUpdate,
+    Checked(Result<Option<String>, String>),
+    Notices(Option<usize>),
+    MarkRead,
     Loaded(Mode, Result<catalog::Catalog, String>),
     Refresh,
     ClearCache,
@@ -645,7 +660,14 @@ impl Component for AppState {
             Err(e) => (Vec::new(), None, Some(format!("本次不保存队列 · {e}"))),
         };
         context.spawn_background(|_| Msg::Loaded(Mode::Snapshot, catalog::load(Mode::Snapshot)));
+        let (activity, activity_error) = match activity::Activity::load() {
+            Ok(a) => (a, queue_lock.is_none().then(|| "队列未锁定".to_string())),
+            Err(e) => (Default::default(), Some(e)),
+        };
         Self {
+            activity, activity_error, records: false, confirm_clear: false,
+            checking: false, available: false,
+            update_hint: "手动查询 GitHub 最新正式版，不会自动安装。".into(),
             devices: Vec::new(),
             cached: HashMap::new(),
             roms: Vec::new(),
@@ -687,6 +709,52 @@ impl Component for AppState {
 
     fn update(&mut self, message: Msg, context: &ComponentContext<Self>) {
         match message {
+            Msg::Records(open) => {
+                self.records = open;
+                self.confirm_clear = false;
+            }
+            Msg::ClearRecords => {
+                if self.confirm_clear {
+                    self.activity.completed.clear();
+                    self.save_activity();
+                }
+                self.confirm_clear = !self.confirm_clear;
+            }
+            Msg::Folder(path) => {
+                if let Some(dir) = path.parent().filter(|p| p.is_absolute() && p.is_dir()) {
+                    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                } else {
+                    self.records = false;
+                    self.status = "下载目录不存在或已移动".into();
+                }
+            }
+            Msg::Notices(value) => {
+                if let Some(i) = value { self.draft.mute_notifications = i == 1; }
+            }
+            Msg::CheckUpdate => {
+                if self.available {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg("https://github.com/mcxiaoshan864/KiteSift/releases/latest").spawn();
+                } else if !self.checking {
+                    self.checking = true;
+                    self.update_hint = "正在查询 GitHub…".into();
+                    context.spawn_background(|_| Msg::Checked(activity::check()));
+                }
+            }
+            Msg::Checked(result) => {
+                self.checking = false;
+                self.available = matches!(result, Ok(Some(_)));
+                self.update_hint = match result {
+                    Ok(Some(tag)) => format!("发现新版本 {tag}，点击前往 GitHub 下载。"),
+                    Ok(None) => "当前已是最新正式版。".into(),
+                    Err(_) => "无法查询 GitHub，请稍后重试。".into(),
+                };
+            }
+            Msg::MarkRead => {
+                if let Some(i) = self.device_index {
+                    if self.activity.read(&self.devices[i].base) { self.save_activity(); }
+                }
+            }
             Msg::Refresh if !self.loading => self.load_catalog(Mode::Force, context),
             Msg::RetryHistory if self.history_pending == 0 => self.spawn_history(Mode::Force, context),
             Msg::ClearCache if !self.loading => {
@@ -717,6 +785,7 @@ impl Component for AppState {
                 }
                 self.devices = data.devices;
                 self.cached = data.roms;
+                self.observe_favorites();
                 let counts = category_counts(&self.devices);
                 let mut labels = vec!["全部分类".to_string()];
                 for (index, name) in CATEGORIES.iter().enumerate() {
@@ -961,10 +1030,20 @@ impl Component for AppState {
                     };
                     task.stats.update(task.progress.received.load(Ordering::Relaxed), Instant::now());
                     task.stats.speed = 0.;
+                    if state == TaskState::Done {
+                        if let Some(path) = task.dest.clone() {
+                            self.activity.add(task.title.clone(), path);
+                            self.confirm_clear = false;
+                        }
+                        if !self.settings.mute_notifications {
+                            activity::notify(task.title.clone(), task.id);
+                        }
+                    }
                     task.state = state;
                     task.handle = None;
                     logln!("{text}");
                     self.status = text;
+                    if task.state == TaskState::Done { self.save_activity(); }
                 }
                 self.start_pending(context);
             }
@@ -1063,6 +1142,7 @@ impl Component for AppState {
                 match config::save(&next) {
                     Ok(()) => {
                         self.settings = next;
+                        self.observe_favorites();
                         self.rebuild_devices();
                     }
                     Err(err) => self.status = err,
@@ -1108,6 +1188,7 @@ impl Component for AppState {
                 .client_size(1120.0, 780.0),
         );
 
+        if self.records { return self.records_page(context); }
         // Render only the settings page. The download engine and queue stay alive.
         if self.show_settings {
             return self.settings_page(context);
@@ -1122,7 +1203,7 @@ impl Component for AppState {
                 KeyedView::new(
                     format!("d:{}", device.base),
                     TextBlock::new().text(format!("{}{}   ·   {}",
-                        if self.settings.favorites.contains(&device.base) { "★  " } else { "" },
+                        if self.activity.unread(&device.base) { "🔴 新固件  " } else if self.settings.favorites.contains(&device.base) { "★  " } else { "" },
                         device.name, device.base)),
                 )
                 
@@ -1317,6 +1398,7 @@ impl Component for AppState {
         } else {
             self.history_errors.join(" · ")
         };
+        let unread = self.device_index.is_some_and(|i| self.activity.unread(&self.devices[i].base));
         let header = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .column_spacing(12.0)
@@ -1340,6 +1422,9 @@ impl Component for AppState {
                             .content(if self.loading { "刷新中…" } else { "刷新" }),
                         Button::new().is_enabled(!self.loading && self.history_pending == 0 && !self.history_errors.is_empty())
                             .on_click(context.callback(|_: ()| Msg::RetryHistory)).content("重试历史"),
+                        if unread { View::from(Button::new()
+                            .on_click(context.callback(|_: ()| Msg::MarkRead)).content("标为已读")) } else { View::from(Border::new()) },
+                        Button::new().on_click(context.callback(|_: ()| Msg::Records(true))).content("下载历史"),
                         Button::new().on_click(context.callback(|_: ()| Msg::OpenSettings)).content("设置"),
                     )),
                 ),

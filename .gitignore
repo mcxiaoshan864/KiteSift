@@ -11,3 +11,6 @@
 Thumbs.db
 /logs
 /tasks.json
+
+/activity.json
+/activity.json.tmp

@@ -29,6 +29,8 @@ pub struct Settings {
     #[serde(default)]
     pub last_device: Option<String>,
     #[serde(default)]
+    pub mute_notifications: bool,
+    #[serde(default)]
     pub last_region: String,
 }
 
@@ -44,6 +46,7 @@ impl Default for Settings {
             favorites: Default::default(),
             last_device: None,
             last_region: String::new(),
+            mute_notifications: false,
         }
     }
 }

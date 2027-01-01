@@ -122,6 +122,16 @@ impl AppState {
                 number(self.draft.limit_mib as f64, 0., 10240.)
                     .on_value_changed(context.callback(Msg::GlobalLimit)),
             ),
+            row(
+                "下载完成通知",
+                "成功后发送 Windows 系统通知，遵循系统免打扰设置。",
+                ComboBox::new()
+                    .width(196.)
+                    .is_enabled(enabled)
+                    .items_source(["开启", "关闭"])
+                    .selected_index(Some(self.draft.mute_notifications as usize))
+                    .on_selection_changed(context.callback(Msg::Notices)),
+            ),
             heading("存储"),
             row(
                 "目录缓存",
@@ -130,6 +140,21 @@ impl AppState {
                     .is_enabled(enabled && !self.loading)
                     .on_click(context.callback(|_: ()| Msg::ClearCache))
                     .content("清除缓存"),
+            ),
+            heading("关于拾包鸢"),
+            row(
+                concat!("KiteSift  v", env!("CARGO_PKG_VERSION")),
+                &self.update_hint,
+                Button::new()
+                    .is_enabled(!self.checking && enabled)
+                    .on_click(context.callback(|_: ()| Msg::CheckUpdate))
+                    .content(if self.available {
+                        "前往下载"
+                    } else if self.checking {
+                        "检查中…"
+                    } else {
+                        "检查更新"
+                    }),
             ),
         ]);
         let header = Grid::new()
